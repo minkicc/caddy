@@ -21,14 +21,17 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
@@ -66,6 +69,141 @@ func TestHTTPInclude(t *testing.T) {
 			t.Errorf("Test %d: got error: %v", i, result)
 		}
 	}
+}
+
+func TestHTTPIncludeRecursion(t *testing.T) {
+	t.Run("spoofed header does not break httpInclude", func(t *testing.T) {
+		for _, val := range []string{"3", "99", "not-a-number"} {
+			tplContext := getContextOrFail(t)
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte("ok"))
+			})
+			ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, http.Handler(h))
+			tplContext.Req = tplContext.Req.WithContext(ctx)
+			tplContext.Req.Header.Set("Caddy-Templates-Include", val)
+
+			got, err := tplContext.funcHTTPInclude("/partial")
+			if err != nil {
+				t.Fatalf("spoofed header %q caused unexpected error: %v", val, err)
+			}
+			if got != "ok" {
+				t.Fatalf("spoofed header %q: got %q, want %q", val, got, "ok")
+			}
+		}
+	})
+
+	t.Run("negative spoofed header cannot bypass recursion limit", func(t *testing.T) {
+		tplContext := getContextOrFail(t)
+		calls := 0
+		var recursiveHandler http.Handler
+		recursiveHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls > 10 {
+				http.Error(w, "runaway recursion", http.StatusInternalServerError)
+				return
+			}
+			subCtx := TemplateContext{
+				Root:       tplContext.Root,
+				Req:        r.WithContext(context.WithValue(r.Context(), caddyhttp.ServerCtxKey, recursiveHandler)),
+				RespHeader: WrappedHeader{make(http.Header)},
+			}
+			out, err := subCtx.funcHTTPInclude("/loop")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Write([]byte(out))
+		})
+		ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, recursiveHandler)
+		tplContext.Req = tplContext.Req.WithContext(ctx)
+		tplContext.Req.Header.Set("Caddy-Templates-Include", "-100")
+
+		_, err := tplContext.funcHTTPInclude("/loop")
+		if err == nil {
+			t.Fatal("expected recursion error, got nil")
+		}
+		if calls != 3 {
+			t.Fatalf("expected virtual request to stop at depth 3, got %d calls", calls)
+		}
+	})
+
+	t.Run("does not pass spoofed header to virtual request", func(t *testing.T) {
+		tplContext := getContextOrFail(t)
+		var gotHeader []string
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHeader = r.Header.Values(recursionPreventionHeader)
+			w.Write([]byte("ok"))
+		})
+		ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, http.Handler(h))
+		tplContext.Req = tplContext.Req.WithContext(ctx)
+		tplContext.Req.Header[recursionPreventionHeader] = []string{"2", "spoofed"}
+
+		if _, err := tplContext.funcHTTPInclude("/partial"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := []string{recursionToken + "1"}; !slices.Equal(gotHeader, want) {
+			t.Fatalf("got header %q, want %q", gotHeader, want)
+		}
+		if got := tplContext.Req.Header.Get(recursionPreventionHeader); got != "2" {
+			t.Fatalf("original request header was changed to %q", got)
+		}
+	})
+
+	t.Run("loop through a proxy stops at depth 3", func(t *testing.T) {
+		tplContext := getContextOrFail(t)
+		calls := 0
+		var h http.Handler
+		h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls > 10 {
+				http.Error(w, "runaway recursion", http.StatusInternalServerError)
+				return
+			}
+			// only the headers survive being proxied, not the context
+			proxied := httptest.NewRequest(http.MethodGet, r.URL.String(), nil)
+			proxied.Header = r.Header.Clone()
+			subCtx := TemplateContext{
+				Root:       tplContext.Root,
+				Req:        proxied.WithContext(context.WithValue(proxied.Context(), caddyhttp.ServerCtxKey, h)),
+				RespHeader: WrappedHeader{make(http.Header)},
+			}
+			if _, err := subCtx.funcHTTPInclude("/loop"); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
+		})
+		ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, h)
+		tplContext.Req = tplContext.Req.WithContext(ctx)
+
+		if _, err := tplContext.funcHTTPInclude("/loop"); err == nil {
+			t.Fatal("expected recursion error, got nil")
+		}
+		if calls != 3 {
+			t.Fatalf("expected virtual request to stop at depth 3, got %d calls", calls)
+		}
+	})
+
+	t.Run("nested httpInclude inside rendered body stops at depth 3", func(t *testing.T) {
+		tplContext := getContextOrFail(t)
+		calls := 0
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls > 10 {
+				http.Error(w, "runaway recursion", http.StatusInternalServerError)
+				return
+			}
+			w.Write([]byte(`{{httpInclude "/loop"}}`))
+		})
+		ctx := context.WithValue(tplContext.Req.Context(), caddyhttp.ServerCtxKey, http.Handler(h))
+		tplContext.Req = tplContext.Req.WithContext(ctx)
+
+		_, err := tplContext.funcHTTPInclude("/loop")
+		if err == nil || !strings.Contains(err.Error(), "virtual request cycle") {
+			t.Fatalf("expected virtual request cycle error, got %v", err)
+		}
+		if calls != 3 {
+			t.Fatalf("expected nested template httpInclude to stop at depth 3, got %d calls", calls)
+		}
+	})
 }
 
 func TestMarkdown(t *testing.T) {
@@ -604,6 +742,17 @@ yeah`,
 			body:   "\n### Test\n...\nyeah",
 		},
 		{
+			// yaml closed with dots, with a '---' rule later in the body
+			input: `---
+title: Welcome
+...
+### Test
+---
+yeah`,
+			expect: `Welcome`,
+			body:   "\n### Test\n---\nyeah",
+		},
+		{
 			// toml
 			input: `+++
 title = "Welcome"
@@ -707,4 +856,53 @@ func initTestContext() (TemplateContext, error) {
 		Req:        request,
 		RespHeader: WrappedHeader{make(http.Header)},
 	}, nil
+}
+// TestFuncPlaceholderPropagatesOnlyBodyLimitMarker verifies that the template
+// placeholder function aborts only on the request-body limit marker and keeps
+// rendering unrelated errors as text, exactly like before.
+func TestFuncPlaceholderPropagatesOnlyBodyLimitMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		value     any
+		wantAbort bool
+	}{
+		{name: "body limit marker aborts the template", value: caddyhttp.RequestBodyLimitError{Err: &http.MaxBytesError{Limit: 10}}, wantAbort: true},
+		{name: "unrelated handler error renders as text like before", value: caddyhttp.HandlerError{Err: errors.New("boom"), StatusCode: http.StatusInternalServerError}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repl := caddy.NewReplacer()
+			repl.Map(func(name string) (any, bool) {
+				if name == "http.request.body" {
+					return tc.value, true
+				}
+				return nil, false
+			})
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, repl))
+			c := TemplateContext{Req: req}
+
+			out, err := c.funcPlaceholder("http.request.body")
+
+			if tc.wantAbort {
+				var marker caddyhttp.RequestBodyLimitError
+				if err == nil || !errors.As(err, &marker) {
+					t.Fatalf("expected the body limit marker but got %q, %v", out, err)
+				}
+				handlerErr, ok := err.(caddyhttp.HandlerError)
+				if !ok || handlerErr.StatusCode != http.StatusRequestEntityTooLarge {
+					t.Errorf("expected a 413 handler error carrying the marker but got %v", err)
+				}
+				if out != "" {
+					t.Errorf("expected an empty string on abort but got %q", out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unrelated handler errors must render as text like before but got %v", err)
+			}
+			if !strings.Contains(out, "boom") {
+				t.Errorf("expected the error text in the output but got %q", out)
+			}
+		})
+	}
 }

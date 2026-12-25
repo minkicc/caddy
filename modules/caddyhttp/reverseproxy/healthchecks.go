@@ -410,9 +410,14 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 		u.Host = net.JoinHostPort(host, port)
 	}
 
-	// override health check schemes if applicable
+	// override health check schemes if applicable, based on the port
+	// the health check connects to (health_upstream may change it)
 	if hcsot, ok := h.Transport.(HealthCheckSchemeOverriderTransport); ok {
-		hcsot.OverrideHealthCheckScheme(u, port)
+		_, hcPort, err := net.SplitHostPort(u.Host)
+		if err != nil {
+			hcPort = port
+		}
+		hcsot.OverrideHealthCheckScheme(u, hcPort)
 	}
 
 	// if we have a provisioned uri, use that, otherwise use
@@ -430,8 +435,10 @@ func (h *Handler) doActiveHealthCheck(dialInfo DialInfo, hostAddr string, networ
 	// if body is provided, create a reader for it, otherwise nil
 	var requestBody io.Reader
 	if h.HealthChecks.Active.Body != "" {
-		// set body, using replacer
-		requestBody = strings.NewReader(repl.ReplaceAll(h.HealthChecks.Active.Body, ""))
+		// Set body, using replacer. Only known placeholders are replaced: the
+		// body is often JSON, whose braces would otherwise be read as
+		// placeholders and blanked, sending an empty body instead.
+		requestBody = strings.NewReader(repl.ReplaceKnown(h.HealthChecks.Active.Body, ""))
 	}
 
 	// attach dialing information to this request, as well as context values that

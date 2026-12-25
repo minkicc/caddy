@@ -78,6 +78,8 @@ type Logging struct {
 	// must have their keys added to this list so they
 	// can be closed when cleaning up
 	writerKeys []string
+
+	owner *loggingOwner
 }
 
 // openLogs sets up the config and opens all the configured writers.
@@ -99,6 +101,11 @@ func (logging *Logging) openLogs(ctx Context) error {
 			return fmt.Errorf("setting up sink log: %v", err)
 		}
 	}
+	var sink *zap.Logger
+	if logging.Sink != nil {
+		sink = logging.Sink.logger
+	}
+	logging.owner = claimLogging(sink)
 
 	// as a special case, set up the default structured Caddy log next
 	if err := logging.setupNewDefault(ctx); err != nil {
@@ -118,14 +125,15 @@ func (logging *Logging) openLogs(ctx Context) error {
 		}
 
 		// Any other logs that use the discard writer can be deleted
-		// entirely. This avoids encoding and processing of each
+		// entirely, unless their core module honors the log's level
+		// and sampling. This avoids encoding and processing of each
 		// log entry that would just be thrown away anyway. Notably,
 		// we do not reach this point for the default log, which MUST
 		// exist, otherwise core log emissions would panic because
 		// they use the Log() function directly which expects a non-nil
-		// logger. Even if we keep logs with a discard writer, they
-		// have a nop core, and keeping them at all seems unnecessary.
-		if _, ok := l.writerOpener.(*DiscardWriter); ok {
+		// logger.
+		_, discards := l.writerOpener.(*DiscardWriter)
+		if _, exports := l.coreModule.(HonorsLogLevelAndSampling); discards && !exports {
 			delete(logging.Logs, name)
 			continue
 		}
@@ -172,6 +180,7 @@ func (logging *Logging) setupNewDefault(ctx Context) error {
 	defaultLoggerMu.Lock()
 	oldDefault := defaultLogger
 	defaultLogger = newDefault
+	logging.owner.defaultLog = newDefault
 	defaultLoggerMu.Unlock()
 
 	// if the new writer is different, indicate it in the logs for convenience
@@ -206,6 +215,9 @@ func (logging *Logging) setupNewDefault(ctx Context) error {
 // A successful call to openLogs calls this automatically
 // when the context is canceled.
 func (logging *Logging) closeLogs() error {
+	if logging.owner != nil {
+		logging.owner.release()
+	}
 	for _, key := range logging.writerKeys {
 		_, err := writers.Delete(key)
 		if err != nil {
@@ -213,6 +225,69 @@ func (logging *Logging) closeLogs() error {
 		}
 	}
 	return nil
+}
+
+// loggingOwner tracks overlapping configurations, including ones still being
+// provisioned. Old configuration cleanup must not undo newer redirects, and a
+// failed new configuration must restore the most recent still-live owner.
+type loggingOwner struct {
+	defaultLog *defaultCustomLog
+	stdLog     stdLogState
+}
+
+type stdLogState struct {
+	output io.Writer
+	flags  int
+	prefix string
+}
+
+func currentStdLog() stdLogState {
+	return stdLogState{log.Writer(), log.Flags(), log.Prefix()}
+}
+
+func (s stdLogState) restore() {
+	log.SetOutput(s.output)
+	log.SetFlags(s.flags)
+	log.SetPrefix(s.prefix)
+}
+
+func claimLogging(sink *zap.Logger) *loggingOwner {
+	defaultLoggerMu.Lock()
+	defer defaultLoggerMu.Unlock()
+	if len(loggingOwners) == 0 {
+		loggingBaseline = loggingOwner{defaultLogger, currentStdLog()}
+	}
+	owner := &loggingOwner{defaultLog: defaultLogger, stdLog: loggingBaseline.stdLog}
+	if sink != nil {
+		// zap's undo function always restores stderr, not the previous writer.
+		// Save the full state ourselves so failed provisioning can roll back.
+		zap.RedirectStdLog(sink)
+		owner.stdLog = currentStdLog()
+	} else {
+		owner.stdLog.restore()
+	}
+	loggingOwners = append(loggingOwners, owner)
+	return owner
+}
+
+func (o *loggingOwner) release() {
+	defaultLoggerMu.Lock()
+	defer defaultLoggerMu.Unlock()
+	for i, owner := range loggingOwners {
+		if owner != o {
+			continue
+		}
+		loggingOwners = slices.Delete(loggingOwners, i, i+1)
+		if i == len(loggingOwners) {
+			restore := &loggingBaseline
+			if i > 0 {
+				restore = loggingOwners[i-1]
+			}
+			defaultLogger = restore.defaultLog
+			restore.stdLog.restore()
+		}
+		return
+	}
 }
 
 // Logger returns a logger that is ready for the module to use.
@@ -306,6 +381,8 @@ type BaseLog struct {
 
 	// Tees entries through a zap.Core module which can extract
 	// log entry metadata and fields for further processing.
+	// The module receives every entry, regardless of the log's
+	// level and sampling, unless it opts in to them.
 	CoreRaw json.RawMessage `json:"core,omitempty" caddy:"namespace=caddy.logging.cores inline_key=module"`
 
 	// Level is the minimum level to emit, and is inclusive.
@@ -336,6 +413,7 @@ type BaseLog struct {
 	writer       io.WriteCloser
 	encoder      zapcore.Encoder
 	levelEnabler zapcore.LevelEnabler
+	coreModule   zapcore.Core
 	core         zapcore.Core
 }
 
@@ -381,43 +459,59 @@ func (cl *BaseLog) provisionCommon(ctx Context, logging *Logging) error {
 	if cl.encoder == nil {
 		cl.encoder = newDefaultProductionLogEncoder(cl.writerOpener)
 	}
-	cl.buildCore()
+	var extra zapcore.Core
 	if cl.CoreRaw != nil {
 		mod, err := ctx.LoadModule(cl, "CoreRaw")
 		if err != nil {
 			return fmt.Errorf("loading log core module: %v", err)
 		}
-		core := mod.(zapcore.Core)
-		cl.core = zapcore.NewTee(cl.core, core)
+		extra = mod.(zapcore.Core)
+		cl.coreModule = extra
+		if c, ok := extra.(ConfiguresFromLogEncoder); ok {
+			if err := c.ConfigureFromLogEncoder(cl.encoder); err != nil {
+				return fmt.Errorf("configuring log core module: %v", err)
+			}
+		}
 	}
+	cl.buildCore(extra)
 	return nil
 }
 
-func (cl *BaseLog) buildCore() {
+func (cl *BaseLog) buildCore(extra zapcore.Core) {
+	var cores []zapcore.Core
+	if _, ok := cl.writerOpener.(*DiscardWriter); !ok {
+		cores = append(cores, zapcore.NewCore(
+			cl.encoder,
+			zapcore.AddSync(cl.writer),
+			cl.levelEnabler,
+		))
+	}
+	if _, ok := extra.(HonorsLogLevelAndSampling); ok {
+		cores = append(cores, &levelFilteredCore{Core: extra, level: cl.levelEnabler})
+		extra = nil
+	}
 	// logs which only discard their output don't need
 	// to perform encoding or any other processing steps
 	// at all, so just shortcut to a nop core instead
-	if _, ok := cl.writerOpener.(*DiscardWriter); ok {
-		cl.core = zapcore.NewNopCore()
-		return
+	c := zapcore.NewNopCore()
+	if len(cores) > 0 {
+		c = zapcore.NewTee(cores...)
+		if cl.Sampling != nil {
+			if cl.Sampling.Interval == 0 {
+				cl.Sampling.Interval = 1 * time.Second
+			}
+			if cl.Sampling.First == 0 {
+				cl.Sampling.First = 100
+			}
+			if cl.Sampling.Thereafter == 0 {
+				cl.Sampling.Thereafter = 100
+			}
+			c = zapcore.NewSamplerWithOptions(c, cl.Sampling.Interval,
+				cl.Sampling.First, cl.Sampling.Thereafter)
+		}
 	}
-	c := zapcore.NewCore(
-		cl.encoder,
-		zapcore.AddSync(cl.writer),
-		cl.levelEnabler,
-	)
-	if cl.Sampling != nil {
-		if cl.Sampling.Interval == 0 {
-			cl.Sampling.Interval = 1 * time.Second
-		}
-		if cl.Sampling.First == 0 {
-			cl.Sampling.First = 100
-		}
-		if cl.Sampling.Thereafter == 0 {
-			cl.Sampling.Thereafter = 100
-		}
-		c = zapcore.NewSamplerWithOptions(c, cl.Sampling.Interval,
-			cl.Sampling.First, cl.Sampling.Thereafter)
+	if extra != nil {
+		c = zapcore.NewTee(c, extra)
 	}
 	cl.core = c
 }
@@ -444,9 +538,12 @@ func (cl *BaseLog) buildOptions() ([]zap.Option, error) {
 // global logger in the log package. This is necessary because
 // module dependencies which are not built specifically for
 // Caddy will use the standard logger. This is also known as
-// the "sink" logger.
+// the "sink" logger. Removing it on reload restores the standard logger's
+// original output, prefix, and flags.
 type SinkLog struct {
 	BaseLog
+
+	logger *zap.Logger
 }
 
 func (sll *SinkLog) provision(ctx Context, logging *Logging) error {
@@ -459,8 +556,7 @@ func (sll *SinkLog) provision(ctx Context, logging *Logging) error {
 		return err
 	}
 
-	logger := zap.New(sll.core, options...)
-	ctx.cleanupFuncs = append(ctx.cleanupFuncs, zap.RedirectStdLog(logger))
+	sll.logger = zap.New(sll.core, options...)
 	return nil
 }
 
@@ -550,7 +646,12 @@ func (cl *CustomLog) loggerAllowed(name string, isModule bool) bool {
 		for _, namespace := range cl.Include {
 			var hasPrefix bool
 			if isModule {
-				hasPrefix = strings.HasPrefix(namespace+".", name)
+				// the namespace is the module or one of its
+				// sub-loggers (e.g. "http.log.access" for "http")
+				hasPrefix = strings.HasPrefix(namespace+".", name) ||
+					// the namespace is a parent of the module (e.g.
+					// "http.handlers" for "http.handlers.file_server")
+					strings.HasPrefix(name, namespace+".")
 			} else {
 				hasPrefix = strings.HasPrefix(name, namespace+".")
 			}
@@ -589,6 +690,27 @@ func (cl *CustomLog) loggerAllowed(name string, isModule bool) bool {
 
 	return (longestAccept > longestReject) ||
 		(len(cl.Include) == 0 && longestReject == 0)
+}
+
+// levelFilteredCore applies the log's level to a core module, which otherwise receives every entry.
+type levelFilteredCore struct {
+	zapcore.Core
+	level zapcore.LevelEnabler
+}
+
+func (c *levelFilteredCore) Enabled(lvl zapcore.Level) bool {
+	return c.level.Enabled(lvl) && c.Core.Enabled(lvl)
+}
+
+func (c *levelFilteredCore) With(fields []zapcore.Field) zapcore.Core {
+	return &levelFilteredCore{Core: c.Core.With(fields), level: c.level}
+}
+
+func (c *levelFilteredCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if !c.level.Enabled(ent.Level) {
+		return ce
+	}
+	return c.Core.Check(ent, ce)
 }
 
 // filteringCore filters log entries based on logger name,
@@ -637,7 +759,9 @@ type (
 	// StderrWriter writes logs to standard error.
 	StderrWriter struct{}
 
-	// DiscardWriter discards all writes.
+	// DiscardWriter discards all writes. Entries still reach
+	// the log's core module if it honors the log's level and
+	// sampling, as the otlp core does.
 	DiscardWriter struct{}
 )
 
@@ -718,7 +842,7 @@ func newDefaultProductionLog() (*defaultCustomLog, error) {
 	cl.encoder = newDefaultProductionLogEncoder(cl.writerOpener)
 	cl.levelEnabler = zapcore.InfoLevel
 
-	cl.buildCore()
+	cl.buildCore(nil)
 
 	logger := zap.New(cl.core)
 
@@ -797,10 +921,25 @@ func BufferedLog() (*zap.Logger, *zap.Logger, *internal.LogBufferCore) {
 	return defaultLogger.logger, origLogger, bufferCore
 }
 
+// UnbufferDefaultLogger restores the default logger's underlying zap.Logger to orig
+// if the default logger is still pointing to a buffer core, flushing any remaining buffered logs.
+func UnbufferDefaultLogger(orig *zap.Logger) {
+	defaultLoggerMu.Lock()
+	defer defaultLoggerMu.Unlock()
+	if defaultLogger != nil && defaultLogger.logger != nil {
+		if bufferCore, ok := defaultLogger.logger.Core().(*internal.LogBufferCore); ok {
+			bufferCore.FlushTo(orig)
+			defaultLogger.logger = orig
+		}
+	}
+}
+
 var (
 	coloringEnabled  = os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "xterm-mono"
 	defaultLogger, _ = newDefaultProductionLog()
 	defaultLoggerMu  sync.RWMutex
+	loggingOwners    []*loggingOwner // protected by defaultLoggerMu
+	loggingBaseline  loggingOwner
 )
 
 var writers = NewUsagePool()
@@ -812,6 +951,21 @@ var writers = NewUsagePool()
 // in order to determine the correct default.
 type ConfiguresFormatterDefault interface {
 	ConfigureDefaultFormat(WriterOpener) error
+}
+
+// ConfiguresFromLogEncoder is an optional interface that core
+// modules can implement to get the encoder of their log, for
+// instance to apply the same field filters.
+type ConfiguresFromLogEncoder interface {
+	ConfigureFromLogEncoder(zapcore.Encoder) error
+}
+
+// HonorsLogLevelAndSampling is an optional interface that core
+// modules can implement to only receive the entries that pass
+// their log's level and sampling, including when the log's
+// output is discard.
+type HonorsLogLevelAndSampling interface {
+	HonorsLogLevelAndSampling()
 }
 
 const DefaultLoggerName = "default"

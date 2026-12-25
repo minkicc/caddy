@@ -16,6 +16,8 @@ package templates
 
 import (
 	"bytes"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -174,16 +176,19 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 	// prevent virtual request loops by counting how many levels
 	// deep we are; and if we get too deep, return an error
 	recursionCount := 1
-	if numStr := c.Req.Header.Get(recursionPreventionHeader); numStr != "" {
+	if numStr, ok := strings.CutPrefix(c.Req.Header.Get(recursionPreventionHeader), recursionToken); ok {
 		num, err := strconv.Atoi(numStr)
-		if err != nil {
-			return "", fmt.Errorf("parsing %s: %v", recursionPreventionHeader, err)
-		}
-		if num >= 3 {
+		if err != nil || num < 0 || num >= 3 {
 			return "", fmt.Errorf("virtual request cycle")
 		}
 		recursionCount = num + 1
 	}
+
+	// c is a copy, so this only counts for the virtual request
+	// and for any templates in its response
+	c.Req = c.Req.WithContext(c.Req.Context())
+	c.Req.Header = c.Req.Header.Clone()
+	c.Req.Header.Set(recursionPreventionHeader, recursionToken+strconv.Itoa(recursionCount))
 
 	buf := bufPool.Get().(*bytes.Buffer)
 	buf.Reset()
@@ -198,7 +203,6 @@ func (c TemplateContext) funcHTTPInclude(uri string) (string, error) {
 	virtReq.Header = c.Req.Header.Clone()
 	virtReq.Header.Set("Accept-Encoding", "identity") // https://github.com/caddyserver/caddy/issues/4352
 	virtReq.Trailer = c.Req.Trailer.Clone()
-	virtReq.Header.Set(recursionPreventionHeader, strconv.Itoa(recursionCount))
 
 	vrw := &virtualResponseWriter{body: buf, header: make(http.Header)}
 	server := c.Req.Context().Value(caddyhttp.ServerCtxKey).(http.Handler)
@@ -250,7 +254,7 @@ func (c *TemplateContext) executeTemplateInBuffer(tplName string, buf *bytes.Buf
 	return c.tpl.Execute(buf, c)
 }
 
-func (c TemplateContext) funcPlaceholder(name string) string {
+func (c TemplateContext) funcPlaceholder(name string) (string, error) {
 	repl := c.Req.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
 	// For safety, we don't want to allow the file placeholder in
@@ -258,8 +262,20 @@ func (c TemplateContext) funcPlaceholder(name string) string {
 	// if the template contents were not trusted.
 	repl = repl.WithoutFile()
 
-	value, _ := repl.GetString(name)
-	return value
+	value, _ := repl.Get(name)
+
+	// propagate the request-body limit marker (a 413 from the request_body
+	// max_size limit when {http.request.body} is truncated) so the template
+	// aborts with that status rather than rendering a silently-truncated
+	// body; the marker is wrapped in a status-carrying handler error so the
+	// server renders the 413, and any other value, including unrelated
+	// errors, is converted to a string as before
+	if err, ok := value.(error); ok {
+		if bodyLimit, ok := errors.AsType[caddyhttp.RequestBodyLimitError](err); ok {
+			return "", caddyhttp.HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
+		}
+	}
+	return caddy.ToString(value), nil
 }
 
 func (TemplateContext) funcEnv(varName string) string {
@@ -460,6 +476,8 @@ func (c TemplateContext) funcHTTPError(statusCode int) (bool, error) {
 	c.RespHeader.Header.Del("Etag")
 	c.RespHeader.Header.Del("Last-Modified")
 	c.RespHeader.Header.Del("Accept-Ranges")
+	c.RespHeader.Header.Del("Content-Encoding")
+	c.RespHeader.Header.Del("Content-Range")
 
 	return false, caddyhttp.Error(statusCode, nil)
 }
@@ -475,7 +493,7 @@ func (c TemplateContext) funcHTTPError(statusCode int) (bool, error) {
 func (c TemplateContext) funcHumanize(formatType, data string) (string, error) {
 	// The format type can optionally be followed
 	// by a colon to provide arguments for the format
-	parts := strings.Split(formatType, ":")
+	parts := strings.SplitN(formatType, ":", 2)
 
 	switch parts[0] {
 	case "size":
@@ -583,4 +601,10 @@ var bufPool = sync.Pool{
 // involves iterating the whole map, so do it just once
 var sprigFuncMap = sprig.TxtFuncMap()
 
+// The recursion depth is in a header, not the request context, so that
+// loops through a reverse proxy back to this server are counted too.
 const recursionPreventionHeader = "Caddy-Templates-Include"
+
+// recursionToken marks depths set by this process, since clients
+// can send the header too.
+var recursionToken = rand.Text() + ":"

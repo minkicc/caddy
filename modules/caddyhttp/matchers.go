@@ -29,10 +29,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
-	"github.com/google/cel-go/cel"
-	"github.com/google/cel-go/common/types"
-	"github.com/google/cel-go/common/types/ref"
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common"
+	"cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/parser"
 	"golang.org/x/net/idna"
 
 	"github.com/caddyserver/caddy/v2"
@@ -92,13 +97,12 @@ type (
 	//
 	// Even though wildcards (`*`) operate in the normalized space, the special
 	// escaped wildcard (`%*`), which is not a valid escape sequence, may be
-	// used in place of a span that should NOT be decoded; that is, `/bands/%*`
-	// will match `/bands/AC%2fDC` whereas `/bands/*` will not.
-	//
-	// Even though path matching is done in normalized space, the special
-	// wildcard `%*` may be used in place of a span that should NOT be decoded;
-	// that is, `/bands/%*/` will match `/bands/AC%2fDC/` whereas `/bands/*/`
-	// will not.
+	// used in place of a span that should NOT be decoded; that is, `/bands/%*/`
+	// will match `/bands/AC%2fDC/` whereas `/bands/*/` will not. Note that a
+	// pattern ending in a bare trailing wildcard, such as `/bands/*`, is a
+	// prefix match in normalized space, so it does match `/bands/AC%2fDC`.
+	// Likewise, a pattern whose only wildcard is a trailing `%*` is a prefix
+	// match: `/bands/%*` matches `/bands/AC%2fDC/albums`.
 	//
 	// This matcher is fast, so it does not support regular expressions or
 	// capture groups. For slower but more powerful matching, use the
@@ -406,7 +410,10 @@ func (MatchPath) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-// Provision lower-cases the paths in m to ensure case-insensitive matching.
+// Provision lower-cases the static paths in m to ensure case-insensitive
+// matching. Paths with placeholders are left untouched, since placeholder
+// names can be case-sensitive (e.g. environment variables); they are
+// lower-cased after replacement, at request time.
 func (m MatchPath) Provision(_ caddy.Context) error {
 	for i := range m {
 		if m[i] == "*" && i > 0 {
@@ -414,7 +421,9 @@ func (m MatchPath) Provision(_ caddy.Context) error {
 			m[0] = m[i]
 			break
 		}
-		m[i] = strings.ToLower(m[i])
+		if !strings.Contains(m[i], "{") {
+			m[i] = lowerPath(m[i])
+		}
 	}
 	return nil
 }
@@ -433,12 +442,14 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 	// related to differences between operating systems, applications,
 	// etc; if case-sensitive matching is needed, the regex matcher
 	// can be used instead.
-	reqPath := normalizeWindowsPath(strings.ToLower(r.URL.Path))
+	reqPath := normalizeWindowsPath(lowerPath(r.URL.Path))
 
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
 	for _, matchPattern := range m {
-		matchPattern = repl.ReplaceAll(matchPattern, "")
+		if strings.Contains(matchPattern, "{") {
+			matchPattern = lowerPath(repl.ReplaceAll(matchPattern, ""))
+		}
 
 		// special case: whole path is wildcard; this is unnecessary
 		// as it matches all requests, which is the same as no matcher
@@ -475,12 +486,22 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 				matchPattern = windowsEscapedPathSeparatorRepl.Replace(matchPattern)
 				escapedPath = normalizeWindowsEscapedPath(escapedPath)
 			}
-			reqPathForPattern := CleanPath(escapedPath, mergeSlashes)
-			if m.matchPatternWithEscapeSequence(reqPathForPattern, matchPattern) {
+
+			// escapes can hide slashes and dot segments from CleanPath, but
+			// handlers decode the path first, so match what they will use
+			resolvedPath := resolveEscapedPath(escapedPath, true, true)
+			if m.matchPatternWithEscapeSequence(resolvedPath, matchPattern) {
 				return true, nil
 			}
 
-			// doing prefix/suffix/substring matches doesn't make sense
+			// the pattern may be meant to match repeated slashes, so keep them too
+			unmergedPath := resolveEscapedPath(escapedPath, mergeSlashes, false)
+			if unmergedPath != resolvedPath && m.matchPatternWithEscapeSequence(unmergedPath, matchPattern) {
+				return true, nil
+			}
+
+			// prefix matches are handled above; doing suffix/substring
+			// matches doesn't make sense
 			continue
 		}
 
@@ -534,8 +555,69 @@ func (m MatchPath) MatchWithError(r *http.Request) (bool, error) {
 	return false, nil
 }
 
+// resolveEscapedPath resolves dot segments in an escaped path even if they are
+// escaped, as handlers do after decoding it, and leaves all other escapes as
+// they are. It merges repeated slashes if mergeSlashes is true, and repeated
+// escaped slashes if mergeEscapedSlashes is true. Slashes it keeps don't change
+// how dot segments resolve.
+func resolveEscapedPath(p string, mergeSlashes, mergeEscapedSlashes bool) string {
+	// fast path: nothing to resolve
+	if strings.HasPrefix(p, "/") && !slices.ContainsFunc([]string{"//", "/.", "%2f", "%2F", "%2e", "%2E"},
+		func(s string) bool { return strings.Contains(p, s) }) {
+		return p
+	}
+
+	// split at escaped slashes too, but mark them to restore them later;
+	// an escaped path can't contain a NUL byte
+	segments := strings.Split(strings.TrimPrefix(escapedSlashRepl.Replace(p), "/"), "/")
+	last := len(segments) - 1
+	resolved := segments[:0]
+	trimEmpty := func() {
+		for len(resolved) > 0 && strings.TrimPrefix(resolved[len(resolved)-1], "\x00") == "" {
+			resolved = resolved[:len(resolved)-1]
+		}
+	}
+	for i, segment := range segments {
+		name := strings.TrimPrefix(segment, "\x00")
+		if strings.Contains(name, "%") { // Replace always allocates
+			name = escapedDotRepl.Replace(name)
+		}
+		switch name {
+		case ".":
+			if i == last {
+				trimEmpty()
+			}
+			continue
+		case "..":
+			trimEmpty()
+			resolved = resolved[:max(len(resolved)-1, 0)]
+			if i == last {
+				trimEmpty()
+			}
+			continue
+		case "":
+			// an empty last segment is a trailing slash; others are repeated
+			// slashes, which count as escaped if either of the two is
+			if i != last {
+				escaped := segment != "" || strings.HasPrefix(segments[i+1], "\x00")
+				if (escaped && mergeEscapedSlashes) || (!escaped && mergeSlashes) {
+					continue
+				}
+			}
+		}
+		resolved = append(resolved, segment)
+	}
+	joined := "/" + strings.TrimPrefix(strings.Join(resolved, "/"), "\x00")
+	return strings.ReplaceAll(joined, "/\x00", "%2F")
+}
+
+var (
+	escapedSlashRepl = strings.NewReplacer("%2f", "/\x00", "%2F", "/\x00")
+	escapedDotRepl   = strings.NewReplacer("%2e", ".", "%2E", ".")
+)
+
 func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) bool {
-	escapedPath = strings.ToLower(escapedPath)
+	escapedPath = lowerPath(escapedPath)
 	// We would just compare the pattern against r.URL.Path,
 	// but the pattern contains %, indicating that we should
 	// compare at least some part of the path in raw/escaped
@@ -544,6 +626,7 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 	// of the path, then switching to the escaped parts where
 	// the pattern hints to us wherever % is present.
 	var sb strings.Builder
+	sb.Grow(len(escapedPath))
 
 	// iterate the pattern and escaped path in lock-step;
 	// increment iPattern every time we consume a char from the pattern,
@@ -557,6 +640,7 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 		// get the next character from the request path
 
 		pathCh := string(escapedPath[iPath])
+		pathChLen := 1
 		var escapedPathCh string
 
 		// normalize (decode) escape sequences
@@ -575,7 +659,7 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 				// should be impossible unless EscapedPath() is giving us an invalid sequence!
 				return false
 			}
-			iPath += 2 // escape sequence is 2 bytes longer than normal char
+			pathChLen = 3
 		}
 
 		// now get the next character from the pattern
@@ -587,8 +671,11 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 
 			// if not a wildcard ("%*"), compare literally; consume next two bytes of pattern
 			if len(matchPath) >= iPattern+3 && matchPath[iPattern+1] != '*' {
+				if escapedPathCh == "" {
+					return false
+				}
 				sb.WriteString(escapedPathCh)
-				iPath++
+				iPath += pathChLen
 				iPattern += 2
 				break
 			}
@@ -626,7 +713,7 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 			iPath += until
 		default:
 			sb.WriteString(pathCh)
-			iPath++
+			iPath += pathChLen
 		}
 
 		iPattern++
@@ -650,8 +737,34 @@ func (MatchPath) matchPatternWithEscapeSequence(escapedPath, matchPath string) b
 	matchPath = strings.ReplaceAll(matchPath, "%*", "*")
 
 	// ignore error here because we can't handle it anyway
-	matches, _ := path.Match(matchPath, strings.ToLower(sb.String()))
-	return matches
+	comparePath := lowerPath(sb.String())
+	if matches, _ := path.Match(matchPath, comparePath); matches {
+		return true
+	}
+
+	// a trailing wildcard is a prefix match if it is the only one, as in
+	// patterns without escapes; path.Match alone would stop at a slash
+	prefix, isPrefix := strings.CutSuffix(matchPath, "*")
+	return isPrefix && !strings.Contains(prefix, "*") && strings.HasPrefix(comparePath, prefix)
+}
+
+// lowerPath lowercases Unicode text without replacing invalid UTF-8 path bytes.
+func lowerPath(p string) string {
+	if utf8.ValidString(p) {
+		return strings.ToLower(p)
+	}
+	var sb strings.Builder
+	sb.Grow(len(p))
+	for len(p) > 0 {
+		ch, size := utf8.DecodeRuneInString(p)
+		if ch == utf8.RuneError && size == 1 {
+			sb.WriteByte(p[0])
+		} else {
+			sb.WriteRune(unicode.ToLower(ch))
+		}
+		p = p[size:]
+	}
+	return sb.String()
 }
 
 // windowsEscapedPathSeparatorRepl normalizes Windows backslash separators
@@ -661,6 +774,18 @@ var windowsEscapedPathSeparatorRepl = strings.NewReplacer(
 	"%5c", "%2f",
 	"%5C", "%2f",
 )
+
+// NormalizedPath returns a decoded request path in the form the path matchers
+// evaluate it: rewritten the way the Windows filesystem resolves it (a no-op on
+// other platforms), then cleaned. Consumers that act on a path a matcher has
+// already judged should derive it with this, so the two cannot disagree about
+// which resource a request names. An empty path is returned unchanged.
+func NormalizedPath(p string, mergeSlashes bool) string {
+	if p == "" {
+		return ""
+	}
+	return CleanPath(normalizeWindowsPath(p), mergeSlashes)
+}
 
 // normalizeWindowsPath rewrites a decoded request path the way the Windows
 // filesystem resolves it, so that path matchers (both `path` and `path_regexp`)
@@ -682,6 +807,57 @@ func normalizeWindowsPath(p string) string {
 		segments[i] = strings.TrimRight(s, ". ")
 	}
 	return strings.Join(segments, "/")
+}
+
+const windowsShortNamePunctuation = "$%'-_@~`!(){}^#&"
+
+// possibleWindowsShortNamePart reports whether s could be part of an 8.3
+// alias. Extended characters are allowed when Windows' allowextchar behavior
+// is enabled, so non-ASCII characters must be accepted here to fail closed.
+func possibleWindowsShortNamePart(s string) bool {
+	for _, c := range s {
+		if c >= utf8.RuneSelf ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			strings.ContainsRune(windowsShortNamePunctuation, c) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// HasWindowsShortName reports whether any component of p has the syntax of an
+// NTFS 8.3 short name. Both slash types separate components on Windows, which
+// also ignores trailing dots and spaces in each component.
+func HasWindowsShortName(p string) bool {
+	for _, component := range strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		component = strings.TrimRight(component, ". ")
+		base, extension, hasExtension := strings.Cut(component, ".")
+		if utf8.RuneCountInString(base) > 8 || !possibleWindowsShortNamePart(base) ||
+			(hasExtension && (utf8.RuneCountInString(extension) > 3 || !possibleWindowsShortNamePart(extension))) {
+			continue
+		}
+
+		tilde := strings.LastIndexByte(base, '~')
+		if tilde <= 0 || tilde == len(base)-1 {
+			continue
+		}
+		shortNameNumber := base[tilde+1:]
+		for _, c := range shortNameNumber {
+			if c < '0' || c > '9' {
+				shortNameNumber = ""
+				break
+			}
+		}
+		if shortNameNumber != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeWindowsEscapedPath applies the same Windows normalization as
@@ -709,7 +885,7 @@ func normalizeWindowsEscapedPath(p string) string {
 	start := 0
 	flush := func(end int) {
 		seg := p[start:end]
-		if seg != "." && seg != ".." {
+		if dots := escapedDotRepl.Replace(seg); dots != "." && dots != ".." {
 			seg = trimWindowsEscapedTrailingDotSpace(seg)
 		}
 		sb.WriteString(seg)
@@ -828,6 +1004,13 @@ func (m MatchPathRE) MatchWithError(r *http.Request) (bool, error) {
 // Example:
 //
 //	expression path_regexp('^/bar')
+//
+// The pattern is a CEL string literal, so CEL's own escape sequences
+// (e.g. \b, \n, \t) are interpreted before the result reaches the regexp
+// engine. A pattern that needs a literal backslash escape meant for the
+// regexp engine, such as \b for a word boundary, should be written as a
+// CEL raw string (prefixed with r) so CEL passes the backslash through
+// unchanged: expression path_regexp(r'^/bar\b').
 func (MatchPathRE) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 	unnamedPattern, err := CELMatcherImpl(
 		"path_regexp",
@@ -1294,6 +1477,15 @@ func (m MatchHeaderRE) Validate() error {
 // Example:
 //
 //	expression header_regexp('foo', 'Field', 'fo+')
+//
+// The pattern is a CEL string literal, so CEL's own escape sequences
+// (e.g. \b, \n, \t) are interpreted before the result reaches the regexp
+// engine. A pattern that needs a literal backslash escape meant for the
+// regexp engine, such as \b for a word boundary, should be written as a
+// CEL raw string (prefixed with r) so CEL passes the backslash through
+// unchanged: expression header_regexp('foo', 'User-Agent', r'bot\b').
+// Without the r prefix, \b is interpreted by CEL as a backspace
+// character before the regexp engine ever sees the pattern.
 func (MatchHeaderRE) CELLibrary(ctx caddy.Context) (cel.Library, error) {
 	unnamedPattern, err := CELMatcherImpl(
 		"header_regexp",
@@ -1480,6 +1672,60 @@ func (m *MatchTLS) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		}
 	}
 	return nil
+}
+
+// CELLibrary produces options that expose this matcher for use in CEL
+// expression matchers. It mirrors the three states the Caddyfile `tls`
+// matcher itself supports: bare `tls` (any TLS connection, regardless of
+// handshake completion), `tls early_data` (handshake not yet complete), and
+// the otherwise-implicit "handshake complete" case. `tls()` is sugar for
+// `tls('any')`; both spellings are equivalent and supported.
+//
+// Example:
+//
+//	expression tls() && !tls('early_data')
+func (MatchTLS) CELLibrary(ctx caddy.Context) (cel.Library, error) {
+	const funcName = "tls_request_string"
+	factory := func(data ref.Val) (RequestMatcherWithError, error) {
+		str, ok := data.(types.String)
+		if !ok {
+			return nil, errors.New("tls argument was not a string")
+		}
+		switch string(str) {
+		case "any":
+			// Also reachable directly as tls('any'), not just via the
+			// zero-arg tls() macro below -- both are valid and equivalent.
+			return MatchTLS{}, nil
+		case "complete":
+			complete := true
+			return MatchTLS{HandshakeComplete: &complete}, nil
+		case "early_data":
+			complete := false
+			return MatchTLS{HandshakeComplete: &complete}, nil
+		default:
+			return nil, fmt.Errorf("tls argument must be 'any', 'complete', or 'early_data', got %q", str)
+		}
+	}
+
+	// tls() is sugar for tls('any'): it expands to the same 2-arg call the
+	// one-argument form produces, just with the argument injected by the
+	// macro itself instead of typed out by the caller.
+	zeroArgMacro := parser.NewGlobalMacro("tls", 0,
+		func(eh cel.MacroExprFactory, target ast.Expr, args []ast.Expr) (ast.Expr, *common.Error) {
+			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), eh.NewLiteral(types.String("any"))), nil
+		})
+	oneArgMacro := parser.NewGlobalMacro("tls", 1, celMatcherStringMacroExpander(funcName))
+
+	envOptions := []cel.EnvOption{
+		cel.Macros(zeroArgMacro, oneArgMacro),
+		cel.Function(funcName,
+			cel.Overload(funcName, []*cel.Type{cel.ObjectType("http.Request"), cel.StringType}, cel.BoolType),
+			cel.SingletonBinaryBinding(CELMatcherRuntimeFunction(funcName, factory))),
+	}
+	programOptions := []cel.ProgramOption{
+		cel.CustomDecorator(CELMatcherDecorator(funcName, factory)),
+	}
+	return NewMatcherCELLibrary(envOptions, programOptions), nil
 }
 
 // CaddyModule returns the Caddy module information.
@@ -1787,6 +2033,7 @@ var (
 	_ CELLibraryProducer = (*MatchHeader)(nil)
 	_ CELLibraryProducer = (*MatchHeaderRE)(nil)
 	_ CELLibraryProducer = (*MatchProtocol)(nil)
+	_ CELLibraryProducer = (*MatchTLS)(nil)
 	_ CELLibraryProducer = (*VarsMatcher)(nil)
 	_ CELLibraryProducer = (*MatchVarsRE)(nil)
 

@@ -26,6 +26,65 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
+func TestDynamicReplacementExpandedOnce(t *testing.T) {
+	for _, field := range []string{"X-Test", "*"} {
+		for _, invalid := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/invalid=%t", field, invalid), func(t *testing.T) {
+				ops := &HeaderOps{Replace: map[string][]Replacement{
+					field: {{SearchRegexp: "^foo{pattern}$", Replace: "replaced"}},
+				}}
+				if err := ops.Provision(caddy.Context{}); err != nil {
+					t.Fatal(err)
+				}
+				if ops.Replace[field][0].re != nil {
+					t.Fatal("dynamic pattern was precompiled")
+				}
+				pattern := "bar"
+				if invalid {
+					pattern = "["
+				}
+				expansions := 0
+				repl := caddy.NewReplacer()
+				repl.Map(func(key string) (any, bool) {
+					if key == "pattern" {
+						expansions++
+						return pattern, true
+					}
+					return nil, false
+				})
+				for _, value := range []string{"foobar", "foobaz"} {
+					if value == "foobaz" && !invalid {
+						pattern = "baz"
+					}
+					hdr := http.Header{
+						"X-Test": {"foobar", value},
+						"x-test": {value},
+						"Other":  {value},
+					}
+					before := expansions
+					ops.ApplyTo(hdr, repl)
+					if got := expansions - before; got != 1 {
+						t.Fatalf("expanded pattern %d times, want once", got)
+					}
+					want := value
+					if !invalid {
+						want = "replaced"
+					}
+					if hdr["X-Test"][1] != want || hdr["x-test"][0] != want {
+						t.Fatalf("unexpected named-field replacement: %v", hdr)
+					}
+					if field != "*" {
+						want = value
+					}
+					if hdr["Other"][0] != want {
+						t.Fatalf("unexpected other-field replacement: %v", hdr)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestHandler(t *testing.T) {
 	for i, tc := range []struct {
 		handler            Handler
@@ -267,6 +326,64 @@ func TestHandler(t *testing.T) {
 	}
 }
 
+func TestHeaderOpsSetMultipleCookies(t *testing.T) {
+	want := []string{"a=1; Path=/", "b=2; Path=/"}
+	for _, tc := range []struct {
+		fieldName, provisionedName string
+	}{
+		{"Set-Cookie", "Set-Cookie"},
+		{"set-cookie", "Set-Cookie"},
+		{"sEt-CoOkIe", "Set-Cookie"},
+		{"{cookie_header}", "{cookie_header}"},
+		{"set-{cookie_suffix}", "set-{cookie_suffix}"},
+	} {
+		t.Run(tc.fieldName, func(t *testing.T) {
+			ops := HeaderOps{Set: http.Header{tc.fieldName: want}}
+			if err := ops.Provision(caddy.Context{}); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(ops.Set, http.Header{tc.provisionedName: want}) {
+				t.Fatalf("provisioned Set = %v, want field %q", ops.Set, tc.provisionedName)
+			}
+			repl := caddy.NewReplacer()
+			repl.Set("cookie_header", "set-cookie")
+			repl.Set("cookie_suffix", "cookie")
+			hdr := http.Header{"Set-Cookie": {"old=1"}}
+			ops.ApplyTo(hdr, repl)
+			if got := hdr.Values("Set-Cookie"); !reflect.DeepEqual(got, want) {
+				t.Errorf("Set-Cookie values = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestHandlerProvisionSetCollision(t *testing.T) {
+	for _, name := range []string{"request", "response"} {
+		t.Run(name, func(t *testing.T) {
+			ops := &HeaderOps{Set: http.Header{
+				"set-cookie": {"b=2; Path=/"},
+				"Set-Cookie": {"a=1; Path=/"},
+			}}
+			h := Handler{Request: ops}
+			if name == "response" {
+				h = Handler{Response: &RespHeaderOps{HeaderOps: ops}}
+			}
+			if err := h.Provision(caddy.Context{}); err != nil {
+				t.Fatal(err)
+			}
+			want := http.Header{"Set-Cookie": {"a=1; Path=/", "b=2; Path=/"}}
+			if !reflect.DeepEqual(ops.Set, want) {
+				t.Fatalf("provisioned Set = %v, want %v", ops.Set, want)
+			}
+			hdr := make(http.Header)
+			ops.ApplyTo(hdr, caddy.NewReplacer())
+			if !reflect.DeepEqual(hdr, want) {
+				t.Errorf("headers = %v, want %v", hdr, want)
+			}
+		})
+	}
+}
+
 type nextHandler func(http.ResponseWriter, *http.Request) error
 
 func (f nextHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) error {
@@ -374,5 +491,28 @@ func TestPlaceholderInSearchRegexp(t *testing.T) {
 	expected := "prefixPLACEHOLDER-WORKSsuffix"
 	if result != expected {
 		t.Errorf("Expected header value %q, got %q", expected, result)
+	}
+}
+
+func TestReplaceDoesNotMutateSharedValues(t *testing.T) {
+	for i, r := range []Replacement{
+		{Search: "Caddy", Replace: "custom"},
+		{SearchRegexp: "^.*$", Replace: "custom"},
+	} {
+		ops := &HeaderOps{Replace: map[string][]Replacement{"Server": {r}}}
+		if err := ops.Provision(caddy.Context{}); err != nil {
+			t.Fatal(err)
+		}
+		shared := []string{"Caddy"}
+		hdr := http.Header{"Server": shared}
+
+		ops.ApplyTo(hdr, caddy.NewReplacer())
+
+		if got := hdr.Get("Server"); got != "custom" {
+			t.Errorf("Test %d: expected replaced value %q, got %q", i, "custom", got)
+		}
+		if shared[0] != "Caddy" {
+			t.Errorf("Test %d: shared backing array was mutated to %q", i, shared[0])
+		}
 	}
 }

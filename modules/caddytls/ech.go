@@ -101,8 +101,10 @@ func (ech *ECH) Provision(ctx caddy.Context) ([]string, error) {
 		return nil, err
 	}
 	defer func() {
-		if err := storage.Unlock(ctx, echStorageLockName); err != nil {
-			logger.Error("unable to unlock ECH provisioning in storage", zap.Error(err))
+		if err := storage.Unlock(context.WithoutCancel(ctx), echStorageLockName); err != nil {
+			if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				logger.Error("unable to unlock ECH provisioning in storage", zap.Error(err))
+			}
 		}
 	}()
 
@@ -188,7 +190,16 @@ func (ech *ECH) setConfigsFromStorage(ctx caddy.Context, logger *zap.Logger) ([]
 //
 // This function sets/updates the stdlib-ready key list only if a rotation occurs.
 func (ech *ECH) rotateECHKeys(ctx caddy.Context, logger *zap.Logger, storageSynced bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Context == nil {
+		return nil
+	}
 	storage := ctx.Storage()
+	if storage == nil {
+		return nil
+	}
 
 	// all existing configs are now loaded; rotate keys "regularly" as recommended by the spec
 	// (also: "Rotating too frequently limits the client anonymity set." - but the more server
@@ -208,8 +219,10 @@ func (ech *ECH) rotateECHKeys(ctx caddy.Context, logger *zap.Logger, storageSync
 			return err
 		}
 		defer func() {
-			if err := storage.Unlock(ctx, echStorageLockName); err != nil {
-				logger.Error("unable to unlock ECH rotation in storage", zap.Error(err))
+			if err := storage.Unlock(context.WithoutCancel(ctx), echStorageLockName); err != nil {
+				if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+					logger.Error("unable to unlock ECH rotation in storage", zap.Error(err))
+				}
 			}
 		}()
 	}
@@ -221,7 +234,13 @@ func (ech *ECH) rotateECHKeys(ctx caddy.Context, logger *zap.Logger, storageSync
 
 	// iterate the updated list and do any updates as needed
 	for publicName := range ech.configs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		for i := 0; i < len(ech.configs[publicName]); i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			cfg := ech.configs[publicName][i]
 			if time.Since(cfg.meta.Created) >= rotationInterval && cfg.meta.Replaced.IsZero() {
 				// key is due for rotation and it hasn't been replaced yet; do that now
@@ -310,17 +329,40 @@ func (ech *ECH) updateKeyList() {
 	}
 }
 
+// addPublicationHistoryToEchConfigList is needed to initialize the publication history
+// because without it, caddy won't remember successfully published ech records in memory.
+// Ranging over the config slice copies each struct, so initializing a map on
+// a copy would not update the original config. Initialize it before copying instead.
+func addPublicationHistoryToEchConfigList(echCfgList echConfigList) {
+	for i := range echCfgList {
+		if echCfgList[i].meta.Publications == nil {
+			echCfgList[i].meta.Publications = make(publicationHistory)
+		}
+	}
+}
+
 // publishECHConfigs publishes any configs that are configured for publication and which haven't been published already.
-func (t *TLS) publishECHConfigs(logger *zap.Logger) error {
+func (t *TLS) publishECHConfigs(ctx context.Context, logger *zap.Logger) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.ctx.Context == nil {
+		return nil
+	}
 	// make publication exclusive, since we don't need to repeat this unnecessarily
 	storage := t.ctx.Storage()
+	if storage == nil {
+		return nil
+	}
 	const echLockName = "ech_publish"
-	if err := storage.Lock(t.ctx, echLockName); err != nil {
+	if err := storage.Lock(ctx, echLockName); err != nil {
 		return err
 	}
 	defer func() {
-		if err := storage.Unlock(t.ctx, echLockName); err != nil {
-			logger.Error("unable to unlock ECH provisioning in storage", zap.Error(err))
+		if err := storage.Unlock(context.WithoutCancel(ctx), echLockName); err != nil {
+			if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				logger.Error("unable to unlock ECH provisioning in storage", zap.Error(err))
+			}
 		}
 	}()
 
@@ -348,7 +390,7 @@ func (t *TLS) publishECHConfigs(logger *zap.Logger) error {
 	// publish with it, and figure out which inner names to publish
 	// to/for, then publish
 	for _, publication := range publicationList {
-		t.EncryptedClientHello.configsMu.RLock()
+		t.EncryptedClientHello.configsMu.Lock()
 		// this publication is either configured for specific ECH configs,
 		// or we just use an implied default of all ECH configs
 		var echCfgList echConfigList
@@ -356,6 +398,7 @@ func (t *TLS) publishECHConfigs(logger *zap.Logger) error {
 		if publication.Configs == nil {
 			// by default, publish all configs
 			for _, configs := range t.EncryptedClientHello.configs {
+				addPublicationHistoryToEchConfigList(configs)
 				echCfgList = append(echCfgList, configs...)
 				for _, c := range configs {
 					configIDs = append(configIDs, c.ConfigID)
@@ -364,6 +407,7 @@ func (t *TLS) publishECHConfigs(logger *zap.Logger) error {
 		} else {
 			for _, cfgOuterName := range publication.Configs {
 				if cfgList, ok := t.EncryptedClientHello.configs[cfgOuterName]; ok {
+					addPublicationHistoryToEchConfigList(cfgList)
 					echCfgList = append(echCfgList, cfgList...)
 					for _, c := range cfgList {
 						configIDs = append(configIDs, c.ConfigID)
@@ -371,7 +415,7 @@ func (t *TLS) publishECHConfigs(logger *zap.Logger) error {
 				}
 			}
 		}
-		t.EncryptedClientHello.configsMu.RUnlock()
+		t.EncryptedClientHello.configsMu.Unlock()
 
 		// marshal the ECH config list as binary for publication
 		echCfgListBin, err := echCfgList.MarshalBinary()
@@ -446,7 +490,7 @@ func (t *TLS) publishECHConfigs(logger *zap.Logger) error {
 
 			// publish this ECH config list with this publisher
 			pubTime := time.Now()
-			err := publisher.PublishECHConfigList(t.ctx, dnsNamesToPublish, echCfgListBin)
+			err := publisher.PublishECHConfigList(ctx, dnsNamesToPublish, echCfgListBin)
 
 			var publishErrs PublishECHConfigListErrors
 			if errors.As(err, &publishErrs) {
@@ -489,9 +533,6 @@ func (t *TLS) publishECHConfigs(logger *zap.Logger) error {
 					zap.Uint8s("config_ids", configIDs))
 
 				for _, cfg := range echCfgList {
-					if cfg.meta.Publications == nil {
-						cfg.meta.Publications = make(publicationHistory)
-					}
 					if _, ok := cfg.meta.Publications[publisherKey]; !ok {
 						cfg.meta.Publications[publisherKey] = make(map[string]time.Time)
 					}

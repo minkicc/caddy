@@ -53,6 +53,7 @@ func init() {
 	RegisterHandlerDirective("skip_log", parseLogSkip)
 	RegisterHandlerDirective("log_skip", parseLogSkip)
 	RegisterHandlerDirective("log_name", parseLogName)
+	RegisterHandlerDirective("log_level", parseLogLevel)
 }
 
 // parseBind parses the bind directive. Syntax:
@@ -818,7 +819,7 @@ func parseRoute(h Helper) (caddyhttp.MiddlewareHandler, error) {
 		}
 	}
 
-	return buildSubroute(allResults, h.groupCounter, false)
+	return buildSubroute(allResults, h.groupCounter, nil)
 }
 
 func parseHandle(h Helper) (caddyhttp.MiddlewareHandler, error) {
@@ -927,6 +928,7 @@ func parseInvoke(h Helper) (caddyhttp.MiddlewareHandler, error) {
 //	    hostnames <hostnames...>
 //	    output <writer_module> ...
 //	    core   <core_module> ...
+//	    otlp
 //	    format <encoder_module> ...
 //	    level  <level>
 //	}
@@ -1105,14 +1107,20 @@ func parseLogHelper(h Helper, globalLogNames map[string]struct{}) ([]ConfigValue
 
 			cl.Sampling = sampling
 
-		case "core":
+		case "core", "otlp":
 			if err := assertUnique(h.Val()); err != nil {
 				return nil, err
 			}
-			if !h.NextArg() {
-				return nil, h.ArgErr()
+			if cl.CoreRaw != nil {
+				return nil, h.Err("'core' and 'otlp' cannot be used in the same log block")
 			}
 			moduleName := h.Val()
+			if moduleName == "core" {
+				if !h.NextArg() {
+					return nil, h.ArgErr()
+				}
+				moduleName = h.Val()
+			}
 			moduleID := "caddy.logging.cores." + moduleName
 			unm, err := caddyfile.UnmarshalModule(h.Dispenser, moduleID)
 			if err != nil {
@@ -1252,4 +1260,26 @@ func parseLogName(h Helper) (caddyhttp.MiddlewareHandler, error) {
 	return caddyhttp.VarsMiddleware{
 		caddyhttp.AccessLoggerNameVarKey: h.RemainingArgs(),
 	}, nil
+}
+
+// parseLogLevel parses the log_level directive. Syntax:
+//
+//	log_level [<matcher>] <level>
+//
+// The level overrides the access log severity for matching requests.
+// Supported levels are DEBUG, INFO, WARN, and ERROR (case-insensitive).
+func parseLogLevel(h Helper) (caddyhttp.MiddlewareHandler, error) {
+	h.Next() // consume directive name
+	args := h.RemainingArgs()
+	if len(args) != 1 {
+		return nil, h.ArgErr()
+	}
+	if h.NextBlock(0) {
+		return nil, h.Err("log_level directive does not accept blocks")
+	}
+	level, err := zapcore.ParseLevel(args[0])
+	if err != nil || level < zapcore.DebugLevel || level > zapcore.ErrorLevel {
+		return nil, h.Errf("invalid log level %q: expected DEBUG, INFO, WARN, or ERROR", args[0])
+	}
+	return caddyhttp.VarsMiddleware{caddyhttp.LogLevelVar: level.String()}, nil
 }

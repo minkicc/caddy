@@ -467,7 +467,16 @@ func (t *Templates) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		return err
 	}
 
-	rec.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	// responses without a body (HEAD, 1xx, 204, 304) can't tell us the
+	// length of the rendered template, so drop the header rather than
+	// advertising the length of the empty buffer, and a 2xx response to
+	// CONNECT must not have one at all (RFC 9110 §8.6)
+	connectSuccess := r.Method == http.MethodConnect && rec.Status() >= 200 && rec.Status() <= 299
+	if r.Method == http.MethodHead || connectSuccess || !bodyAllowedForStatus(rec.Status()) {
+		rec.Header().Del("Content-Length")
+	} else {
+		rec.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	}
 	rec.Header().Del("Accept-Ranges") // we don't know ranges for dynamically-created content
 	rec.Header().Del("Last-Modified") // useless for dynamic content since it's always changing
 
@@ -479,12 +488,29 @@ func (t *Templates) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddy
 	return rec.WriteResponse()
 }
 
+// bodyAllowedForStatus reports whether a response with the given
+// status may include a body, per RFC 9110 §6.4.1.
+func bodyAllowedForStatus(status int) bool {
+	switch {
+	case status >= 100 && status <= 199:
+		return false
+	case status == http.StatusNoContent:
+		return false
+	case status == http.StatusNotModified:
+		return false
+	}
+	return true
+}
+
 // executeTemplate executes the template contained in wb.buf and replaces it with the results.
 func (t *Templates) executeTemplate(rr caddyhttp.ResponseRecorder, r *http.Request) error {
 	var fs http.FileSystem
 	if t.FileRoot != "" {
-		repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-		fs = http.Dir(repl.ReplaceAll(t.FileRoot, "."))
+		root, err := caddyhttp.ExpandRoot(r, t.FileRoot, ".")
+		if err != nil {
+			return caddyhttp.Error(http.StatusBadRequest, err)
+		}
+		fs = http.Dir(root)
 	}
 
 	ctx := &TemplateContext{
@@ -497,10 +523,19 @@ func (t *Templates) executeTemplate(rr caddyhttp.ResponseRecorder, r *http.Reque
 
 	err := ctx.executeTemplateInBuffer(r.URL.Path, rr.Buffer())
 	if err != nil {
+		// Delete some headers that may have been set by the underlying
+		// handler (such as file_server) which may break the error response.
+		rr.Header().Del("Content-Length")
+		rr.Header().Del("Content-Type")
+		rr.Header().Del("Etag")
+		rr.Header().Del("Last-Modified")
+		rr.Header().Del("Accept-Ranges")
+		rr.Header().Del("Content-Encoding")
+		rr.Header().Del("Content-Range")
+
 		// templates may return a custom HTTP error to be propagated to the client,
 		// otherwise for any other error we assume the template is broken
-		var handlerErr caddyhttp.HandlerError
-		if errors.As(err, &handlerErr) {
+		if handlerErr, ok := errors.AsType[caddyhttp.HandlerError](err); ok {
 			return handlerErr
 		}
 		return caddyhttp.Error(http.StatusInternalServerError, err)

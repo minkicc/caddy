@@ -2,9 +2,11 @@ package logging
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
 	"github.com/caddyserver/caddy/v2"
@@ -28,6 +30,28 @@ func TestIPMaskSingleValue(t *testing.T) {
 	out = f.Filter(zapcore.Field{String: "not-an-ip"})
 	if out.String != "not-an-ip" {
 		t.Fatalf("field has been filtered: %s", out.String)
+	}
+}
+
+func TestIPMaskInvalidCIDR(t *testing.T) {
+	for _, f := range []IPMaskFilter{
+		{IPv4MaskRaw: 33},
+		{IPv4MaskRaw: -1},
+		{IPv6MaskRaw: 129},
+		{IPv6MaskRaw: -8},
+	} {
+		if err := f.Provision(caddy.Context{}); err == nil {
+			t.Errorf("expected error for ipv4=%d ipv6=%d", f.IPv4MaskRaw, f.IPv6MaskRaw)
+		}
+	}
+
+	f := IPMaskFilter{IPv4MaskRaw: 32, IPv6MaskRaw: 128}
+	if err := f.Provision(caddy.Context{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := f.Filter(zapcore.Field{String: "1.2.3.4, 2001:db8::1"})
+	if out.String != "1.2.3.4, 2001:db8::1" {
+		t.Fatalf("field changed with full masks: %s", out.String)
 	}
 }
 
@@ -102,6 +126,23 @@ func TestQueryFilterSingleValue(t *testing.T) {
 	out := f.Filter(zapcore.Field{String: "/path?foo=a&foo=b&bar=c&bar=d&baz=e&hash=hashed"})
 	if out.String != "/path?baz=e&foo=REDACTED&foo=REDACTED&hash=1a06df82" {
 		t.Fatalf("query parameters have not been filtered: %s", out.String)
+	}
+}
+
+func TestQueryFilterHashInRequestURI(t *testing.T) {
+	f := QueryFilter{[]queryFilterAction{
+		{replaceAction, "token", "REDACTED"},
+	}}
+
+	// A request-target has no fragment, so '#' is part of the query.
+	for uri, expected := range map[string]string{
+		"/path?x=1#&token=secret": "/path?token=REDACTED&x=1%23",
+		"/path?token=secret#%zz":  "/path",
+	} {
+		out := f.Filter(zapcore.Field{String: uri})
+		if out.String != expected {
+			t.Errorf("filtering %q: got %q, expected %q", uri, out.String, expected)
+		}
 	}
 }
 
@@ -553,5 +594,31 @@ func TestMultiRegexpFilterOverlappingPatterns(t *testing.T) {
 	expected := "my-SENSITIVE-end"
 	if out.String != expected {
 		t.Fatalf("field has not been filtered correctly: got %s, expected %s", out.String, expected)
+	}
+}
+
+type testObject map[string]string
+
+func (o testObject) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+	for k, v := range o {
+		enc.AddString(k, v)
+	}
+	return nil
+}
+
+func TestFilterEncoderNestedObjectInTreeEncoder(t *testing.T) {
+	tree := zapcore.NewMapObjectEncoder()
+	fe := FilterEncoder{
+		Fields:  map[string]LogFieldFilter{"request>remote_ip": DeleteFilter{}},
+		wrapped: asEncoder(tree),
+	}
+
+	zap.Object("request", testObject{"remote_ip": "192.0.2.1", "host": "example.com"}).AddTo(fe)
+
+	if len(tree.Fields) != 1 {
+		t.Fatalf("expected only the request object at the top level, got %v", tree.Fields)
+	}
+	if got := tree.Fields["request"]; !reflect.DeepEqual(got, map[string]any{"host": "example.com"}) {
+		t.Errorf("unexpected request object %v", got)
 	}
 }

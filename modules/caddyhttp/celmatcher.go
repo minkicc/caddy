@@ -19,24 +19,28 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/google/cel-go/cel"
-	"github.com/google/cel-go/common"
-	"github.com/google/cel-go/common/ast"
-	"github.com/google/cel-go/common/operators"
-	"github.com/google/cel-go/common/types"
-	"github.com/google/cel-go/common/types/ref"
-	"github.com/google/cel-go/common/types/traits"
-	"github.com/google/cel-go/ext"
-	"github.com/google/cel-go/interpreter"
-	"github.com/google/cel-go/interpreter/functions"
-	"github.com/google/cel-go/parser"
+	"cel.dev/cel-go/cel"
+	"cel.dev/cel-go/common"
+	"cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/operators"
+	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
+	"cel.dev/cel-go/common/types/traits"
+	"cel.dev/cel-go/ext"
+	"cel.dev/cel-go/interpreter"
+	"cel.dev/cel-go/interpreter/functions"
+	"cel.dev/cel-go/parser"
 	"go.uber.org/zap"
+	"golang.org/x/net/idna"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -58,6 +62,11 @@ func init() {
 //
 // COMPATIBILITY NOTE: This module is still experimental and is not
 // subject to Caddy's compatibility guarantee.
+//
+// Runtime arguments to template matchers are literal values, including entire
+// concatenations involving runtime data. Static strings retain the matcher's
+// placeholder and wildcard syntax. Regexp and URL-pattern matchers retain their
+// respective pattern languages.
 type MatchExpression struct {
 	// The CEL expression to evaluate. Any Caddy placeholders
 	// will be expanded and situated into proper CEL function
@@ -70,6 +79,7 @@ type MatchExpression struct {
 	Name string `json:"name,omitempty"`
 
 	expandedExpr string
+	placeholders []string
 	prg          cel.Program
 	ta           types.Adapter
 
@@ -192,12 +202,21 @@ func (m *MatchExpression) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("CEL request matcher expects return type of bool, not %s", checked.OutputType())
 	}
 
+	m.placeholders = celPlaceholderNames(checked.NativeRep().Expr())
+
 	// compile the "program"
 	m.prg, err = env.Program(checked, cel.EvalOptions(cel.OptOptimize))
 	if err != nil {
 		return fmt.Errorf("compiling CEL program: %s", err)
 	}
 	return nil
+}
+
+// Placeholders returns the names of the placeholders the provisioned
+// expression reads. A name that is only known at evaluation time is
+// returned as an empty string.
+func (m MatchExpression) Placeholders() []string {
+	return slices.Clone(m.placeholders)
 }
 
 // Match returns true if r matches m.
@@ -232,24 +251,28 @@ func (m *MatchExpression) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	// CEL expression (e.g. strings) and we should retain that
 	if d.CountRemainingArgs() > 1 {
 		m.Expr = strings.Join(d.RemainingArgsRaw(), " ")
-		return nil
+	} else {
+		// there should at least be one arg
+		if !d.NextArg() {
+			return d.ArgErr()
+		}
+
+		// if there's only one token, then we can safely grab the
+		// cleaned token (no quotes) and use that as the expression
+		// because there's no valid CEL expression that is only a
+		// quoted string; commonly quotes are used in Caddyfile to
+		// define the expression
+		m.Expr = d.Val()
+
+		// use the named matcher's name, to fill regexp
+		// matchers names by default
+		m.Name = d.GetContextString(caddyfile.MatcherNameCtxKey)
 	}
 
-	// there should at least be one arg
-	if !d.NextArg() {
-		return d.ArgErr()
+	// a matcher set holds only one expression matcher
+	if d.Next() {
+		return d.Err("repeated expression matchers are not supported, combine them into one expression with &&")
 	}
-
-	// if there's only one token, then we can safely grab the
-	// cleaned token (no quotes) and use that as the expression
-	// because there's no valid CEL expression that is only a
-	// quoted string; commonly quotes are used in Caddyfile to
-	// define the expression
-	m.Expr = d.Val()
-
-	// use the named matcher's name, to fill regexp
-	// matchers names by default
-	m.Name = d.GetContextString(caddyfile.MatcherNameCtxKey)
 
 	return nil
 }
@@ -405,10 +428,12 @@ func CELMatcherImpl(macroName, funcName string, matcherDataTypes []*cel.Type, fa
 			return nil, fmt.Errorf("unsupported matcher data type: %s", matcherDataType)
 		}
 	case 2:
+		// nolint:gosec // false positive, impossible to be out of bounds; see: https://github.com/securego/gosec/issues/1525
 		if matcherDataTypes[0] == cel.StringType && matcherDataTypes[1] == cel.StringType {
 			macro = parser.NewGlobalMacro(macroName, 2, celMatcherStringListMacroExpander(funcName))
 			matcherDataTypes = []*cel.Type{cel.ListType(cel.StringType)}
 		} else {
+			// nolint:gosec // false positive, impossible to be out of bounds; see: https://github.com/securego/gosec/issues/1525
 			return nil, fmt.Errorf("unsupported matcher data type: %s, %s", matcherDataTypes[0], matcherDataTypes[1])
 		}
 	case 3:
@@ -440,16 +465,95 @@ type CELMatcherFactory = func(data ref.Val) (RequestMatcher, error)
 // CELMatcherWithErrorFactory converts a constant CEL value into a RequestMatcherWithError.
 type CELMatcherWithErrorFactory = func(data ref.Val) (RequestMatcherWithError, error)
 
+// CELMatcherLiteralFactory is a factory that handles literal/template provenance
+// itself. Use CELMatcherIsLiteral to inspect strings before native conversion.
+// Other factories continue to receive ordinary CEL strings.
+type CELMatcherLiteralFactory func(data ref.Val) (RequestMatcherWithError, error)
+
+// celMatcherLiteralString retains the provenance of a runtime matcher argument.
+// Its native representation remains a string, including for plugin factories.
+type celMatcherLiteralString struct{ types.String }
+
+type celMatcherLiteralLibrary struct{}
+
+func (celMatcherLiteralLibrary) LibraryName() string { return "caddy.http.matcher_literals" }
+
+func (celMatcherLiteralLibrary) CompileOptions() []cel.EnvOption {
+	return []cel.EnvOption{
+		cel.Function("caddyMatcherLiteral", cel.Overload("caddyMatcherLiteral_string",
+			[]*cel.Type{cel.StringType}, cel.StringType,
+			cel.UnaryBinding(func(v ref.Val) ref.Val {
+				s, ok := v.(types.String)
+				if !ok {
+					return types.ValOrErr(v, "matcher argument must be a string")
+				}
+				return celMatcherLiteralString{s}
+			}))),
+	}
+}
+
+func (celMatcherLiteralLibrary) ProgramOptions() []cel.ProgramOption { return nil }
+
+// CELMatcherIsLiteral reports whether a string argument was evaluated at runtime,
+// rather than supplied as a trusted template in the expression.
+func CELMatcherIsLiteral(v ref.Val) bool {
+	_, ok := v.(celMatcherLiteralString)
+	return ok
+}
+
+// CELMatcherArgument preserves literal/template provenance within matcher input.
+// A concatenation involving runtime data is one literal string, not a template.
+// Custom matcher macros should apply this to their data argument.
+func CELMatcherArgument(eh cel.MacroExprFactory, e ast.Expr) ast.Expr {
+	switch e.Kind() {
+	case ast.MapKind:
+		entries := make([]ast.EntryExpr, 0, len(e.AsMap().Entries()))
+		for _, entry := range e.AsMap().Entries() {
+			pair := entry.AsMapEntry()
+			entries = append(entries, eh.NewMapEntry(
+				CELMatcherArgument(eh, pair.Key()), CELMatcherArgument(eh, pair.Value()), pair.IsOptional()))
+		}
+		return eh.NewMap(entries...)
+	case ast.ListKind:
+		elems := make([]ast.Expr, 0, len(e.AsList().Elements()))
+		for _, elem := range e.AsList().Elements() {
+			elems = append(elems, CELMatcherArgument(eh, elem))
+		}
+		return eh.NewList(elems...)
+	case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.LiteralKind, ast.SelectKind, ast.StructKind:
+		// String expressions are handled below.
+	}
+	if celMatcherStaticString(e) {
+		return e
+	}
+	return eh.NewCall("caddyMatcherLiteral", e)
+}
+
+func celMatcherStaticString(e ast.Expr) bool {
+	if isCELStringLiteral(e) {
+		return true
+	}
+	if e.Kind() != ast.CallKind || e.AsCall().FunctionName() != operators.Add {
+		return false
+	}
+	for _, arg := range e.AsCall().Args() {
+		if !celMatcherStaticString(arg) {
+			return false
+		}
+	}
+	return true
+}
+
 // matcherCELLibrary is a simplistic configurable cel.Library implementation.
 type matcherCELLibrary struct {
 	envOptions     []cel.EnvOption
 	programOptions []cel.ProgramOption
 }
 
-// NewMatcherCELLibrary creates a matcherLibrary from option setes.
+// NewMatcherCELLibrary creates a matcherLibrary from option sets.
 func NewMatcherCELLibrary(envOptions []cel.EnvOption, programOptions []cel.ProgramOption) cel.Library {
 	return &matcherCELLibrary{
-		envOptions:     envOptions,
+		envOptions:     append([]cel.EnvOption{cel.Lib(celMatcherLiteralLibrary{})}, envOptions...),
 		programOptions: programOptions,
 	}
 }
@@ -467,6 +571,9 @@ func (lib *matcherCELLibrary) ProgramOptions() []cel.ProgramOption {
 // the matcher and return a function that references the precompiled and
 // provisioned matcher.
 func CELMatcherDecorator(funcName string, fac any) interpreter.InterpretableDecorator {
+	if factory, ok := fac.(CELMatcherLiteralFactory); ok {
+		fac = CELMatcherWithErrorFactory(factory)
+	}
 	return func(i interpreter.Interpretable) (interpreter.Interpretable, error) {
 		call, ok := i.(interpreter.InterpretableCall)
 		if !ok {
@@ -553,24 +660,45 @@ func CELMatcherDecorator(funcName string, fac any) interpreter.InterpretableDeco
 // is dynamically resolved rather than a set of static constant values.
 func CELMatcherRuntimeFunction(funcName string, fac any) functions.BinaryOp {
 	return func(celReq, matcherData ref.Val) ref.Val {
-		if factory, ok := fac.(CELMatcherWithErrorFactory); ok {
-			matcher, err := factory(matcherData)
+		factoryData := celMatcherUntag(matcherData)
+		if types.IsError(factoryData) {
+			return factoryData
+		}
+		factoryFunc := fac
+		if factory, ok := fac.(CELMatcherLiteralFactory); ok {
+			factoryFunc = CELMatcherWithErrorFactory(factory)
+			factoryData = matcherData
+		}
+		if factory, ok := factoryFunc.(CELMatcherWithErrorFactory); ok {
+			matcher, err := factory(factoryData)
 			if err != nil {
 				return types.WrapErr(err)
 			}
 			httpReq := celReq.Value().(celHTTPRequest)
+			if match, handled, err := celMatchLiteral(matcher, matcherData, httpReq.Request); handled {
+				if err != nil {
+					return types.WrapErr(err)
+				}
+				return types.Bool(match)
+			}
 			match, err := matcher.MatchWithError(httpReq.Request)
 			if err != nil {
 				return types.WrapErr(err)
 			}
 			return types.Bool(match)
 		}
-		if factory, ok := fac.(CELMatcherFactory); ok {
-			matcher, err := factory(matcherData)
+		if factory, ok := factoryFunc.(CELMatcherFactory); ok {
+			matcher, err := factory(factoryData)
 			if err != nil {
 				return types.WrapErr(err)
 			}
 			httpReq := celReq.Value().(celHTTPRequest)
+			if match, handled, err := celMatchLiteral(matcher, matcherData, httpReq.Request); handled {
+				if err != nil {
+					return types.WrapErr(err)
+				}
+				return types.Bool(match)
+			}
 			if m, ok := matcher.(RequestMatcherWithError); ok {
 				match, err := m.MatchWithError(httpReq.Request)
 				if err != nil {
@@ -582,6 +710,233 @@ func CELMatcherRuntimeFunction(funcName string, fac any) functions.BinaryOp {
 		}
 		return types.NewErr("CELMatcherRuntimeFunction invalid matcher factory: %T", fac)
 	}
+}
+
+func celMatcherUntag(v ref.Val) ref.Val {
+	switch val := v.(type) {
+	case celMatcherLiteralString:
+		return val.String
+	case traits.Lister:
+		var elems []ref.Val
+		for i := types.Int(0); i < val.Size().(types.Int); i++ {
+			elem := celMatcherUntag(val.Get(i))
+			if types.IsError(elem) {
+				return elem
+			}
+			elems = append(elems, elem)
+		}
+		return types.NewRefValList(types.DefaultTypeAdapter, elems)
+	case traits.Mapper:
+		entries := make(map[ref.Val]ref.Val)
+		for it := val.Iterator(); it.HasNext() == types.True; {
+			key := it.Next()
+			nativeKey := celMatcherUntag(key)
+			if _, exists := entries[nativeKey]; exists {
+				return types.NewErr("duplicate matcher map key: %v", nativeKey)
+			}
+			value := celMatcherUntag(val.Get(key))
+			if types.IsError(value) {
+				return value
+			}
+			entries[nativeKey] = value
+		}
+		return types.NewRefValMap(types.DefaultTypeAdapter, entries)
+	}
+	return v
+}
+
+// celMatchLiteral implements the literal branches of the built-in template
+// matchers. Static leaves still go through their normal matcher implementation.
+// Other factories receive the same native strings as before.
+func celMatchLiteral(matcher any, data ref.Val, r *http.Request) (bool, bool, error) {
+	if m, ok := matcher.(MatchVarsRE); ok {
+		list, ok := data.(traits.Lister)
+		if !ok || list.Size().(types.Int) < 2 {
+			return false, false, nil
+		}
+		key := list.Get(list.Size().(types.Int) - 2)
+		if !CELMatcherIsLiteral(key) {
+			return false, false, nil
+		}
+		name := key.Value().(string)
+		regexpMatcher, ok := m[name]
+		if !ok {
+			return false, false, nil
+		}
+		actual, err := celMatcherVarString(GetVar(r.Context(), name))
+		if err != nil {
+			return false, true, err
+		}
+		repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+		return regexpMatcher.Match(actual, repl), true, nil
+	}
+	switch matcher.(type) {
+	case MatchPath, MatchHost:
+		list, ok := data.(traits.Lister)
+		if !ok {
+			return false, false, nil
+		}
+		for i := types.Int(0); i < list.Size().(types.Int); i++ {
+			v := list.Get(i)
+			s, ok := v.Value().(string)
+			if !ok {
+				return false, false, nil
+			}
+			var match bool
+			var err error
+			switch matcher.(type) {
+			case MatchPath:
+				if CELMatcherIsLiteral(v) {
+					match = CleanPath(normalizeWindowsPath(lowerPath(r.URL.Path)), !strings.Contains(s, "//")) ==
+						CleanPath(normalizeWindowsPath(lowerPath(s)), !strings.Contains(s, "//"))
+				} else {
+					m := MatchPath{s}
+					if err = m.Provision(caddy.Context{}); err == nil {
+						match, err = m.MatchWithError(r)
+					}
+				}
+			case MatchHost:
+				if CELMatcherIsLiteral(v) {
+					host, _, splitErr := net.SplitHostPort(r.Host)
+					if splitErr != nil {
+						host = r.Host
+					}
+					normalized, convErr := idna.ToASCII(s)
+					if convErr != nil {
+						return false, true, convErr
+					}
+					match = strings.EqualFold(strings.Trim(host, "[]"), normalized)
+				} else {
+					m := MatchHost{s}
+					if err = m.Provision(caddy.Context{}); err == nil {
+						match, err = m.MatchWithError(r)
+					}
+				}
+			}
+			if match || err != nil {
+				return match, true, err
+			}
+		}
+		return false, true, nil
+	case MatchHeader, MatchQuery, VarsMatcher:
+		mapping, ok := data.(traits.Mapper)
+		if !ok {
+			return false, false, nil
+		}
+		repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+		var query url.Values
+		if _, ok := matcher.(MatchQuery); ok {
+			var err error
+			query, err = url.ParseQuery(r.URL.RawQuery)
+			if err != nil {
+				return false, true, nil
+			}
+			if mapping.Size() == types.Int(0) {
+				return len(query) == 0, true, nil
+			}
+		}
+		for it := mapping.Iterator(); it.HasNext() == types.True; {
+			key := it.Next()
+			name := key.Value().(string)
+			value := mapping.Get(key)
+			values := []ref.Val{value}
+			if list, ok := value.(traits.Lister); ok {
+				values = nil
+				for i := types.Int(0); i < list.Size().(types.Int); i++ {
+					values = append(values, list.Get(i))
+				}
+			}
+			var matched bool
+			if _, ok := matcher.(MatchHeader); ok && len(values) == 0 {
+				var err error
+				matched, err = (MatchHeader{name: []string{}}).MatchWithError(r)
+				if err != nil {
+					return false, true, err
+				}
+			}
+			for _, v := range values {
+				s := v.Value().(string)
+				var match bool
+				var err error
+				switch matcher.(type) {
+				case MatchHeader:
+					if CELMatcherIsLiteral(v) {
+						for _, actual := range getHeaderFieldVals(r.Header, name, r.Host, r.TransferEncoding) {
+							match = match || actual == s
+						}
+					} else {
+						match, err = (MatchHeader{name: []string{s}}).MatchWithError(r)
+					}
+				case MatchQuery:
+					param := name
+					if !CELMatcherIsLiteral(key) {
+						param = repl.ReplaceAll(param, "")
+					}
+					if CELMatcherIsLiteral(v) {
+						for _, actual := range query[param] {
+							match = match || actual == s
+						}
+					} else {
+						for _, actual := range query[param] {
+							expanded := repl.ReplaceAll(s, "")
+							match = match || actual == expanded || expanded == "*"
+						}
+					}
+				case VarsMatcher:
+					// Runtime keys name variables, never placeholders.
+					if CELMatcherIsLiteral(key) && strings.HasPrefix(name, "{") && strings.HasSuffix(name, "}") {
+						expected := s
+						if !CELMatcherIsLiteral(v) {
+							expected = repl.ReplaceAll(s, "")
+						}
+						actualString, err := celMatcherVarString(GetVar(r.Context(), name))
+						if err != nil {
+							return false, true, err
+						}
+						match = actualString == expected
+					} else {
+						if CELMatcherIsLiteral(v) {
+							s = celMatcherEscapeBraces.Replace(s)
+						}
+						match, err = (VarsMatcher{name: []string{s}}).MatchWithError(r)
+					}
+				}
+				if err != nil {
+					return false, true, err
+				}
+				matched = matched || match
+			}
+			if _, ok := matcher.(VarsMatcher); ok {
+				if matched {
+					return true, true, nil
+				}
+			} else if !matched {
+				return false, true, nil
+			}
+		}
+		_, vars := matcher.(VarsMatcher)
+		return !vars, true, nil
+	}
+	return false, false, nil
+}
+
+var celMatcherEscapeBraces = strings.NewReplacer("{", `\{`, "}", `\}`)
+
+func celMatcherVarString(value any) (string, error) {
+	switch v := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	case fmt.Stringer:
+		return v.String(), nil
+	case error:
+		if bodyLimit, ok := errors.AsType[RequestBodyLimitError](v); ok {
+			return "", HandlerError{Err: bodyLimit, StatusCode: bodyLimit.StatusCode()}
+		}
+		return v.Error(), nil
+	}
+	return fmt.Sprint(value), nil
 }
 
 // celMatcherStringListMacroExpander validates that the macro is called
@@ -602,7 +957,7 @@ func celMatcherStringListMacroExpander(funcName string) cel.MacroFactory {
 				return nil, eh.NewError(arg.ID(), "matcher arguments must be string constants")
 			}
 		}
-		return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), eh.NewList(matchArgs...)), nil
+		return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, eh.NewList(matchArgs...))), nil
 	}
 }
 
@@ -616,7 +971,7 @@ func celMatcherStringMacroExpander(funcName string) parser.MacroExpander {
 			return nil, eh.NewError(0, "matcher requires one argument")
 		}
 		if isCELStringExpr(args[0]) {
-			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), args[0]), nil
+			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, args[0])), nil
 		}
 		return nil, eh.NewError(args[0].ID(), "matcher argument must be a string literal")
 	}
@@ -650,7 +1005,7 @@ func celMatcherJSONMacroExpander(funcName string) parser.MacroExpander {
 					return nil, eh.NewError(entry.AsMapEntry().Value().ID(), "matcher map values must be string or list literals")
 				}
 			}
-			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), arg), nil
+			return eh.NewCall(funcName, eh.NewIdent(CELRequestVarName), CELMatcherArgument(eh, arg)), nil
 		case ast.UnspecifiedExprKind, ast.CallKind, ast.ComprehensionKind, ast.IdentKind, ast.ListKind, ast.LiteralKind, ast.SelectKind:
 			// appeasing the linter :)
 		}
@@ -727,6 +1082,23 @@ func CELValueToMapStrList(data ref.Val) (map[string][]string, error) {
 		}
 	}
 	return mapStrListStr, nil
+}
+
+// celPlaceholderNames returns the name passed to each placeholder call in e,
+// or an empty string where the name is not a string literal.
+func celPlaceholderNames(e ast.Expr) []string {
+	var names []string
+	ast.PreOrderVisit(e, ast.NewExprVisitor(func(e ast.Expr) {
+		if !isCELCaddyPlaceholderCall(e) {
+			return
+		}
+		name := ""
+		if args := e.AsCall().Args(); len(args) == 2 && isCELStringLiteral(args[1]) {
+			name = args[1].AsLiteral().Value().(string)
+		}
+		names = append(names, name)
+	}))
+	return names
 }
 
 // isCELStringExpr indicates whether the expression is a supported string expression
