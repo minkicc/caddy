@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,6 +109,55 @@ func TestHandleUpdatesCDN(t *testing.T) {
 	}
 	if gotForm.Get("SSLProtocol") != "on" || gotForm.Get("CertType") != "upload" {
 		t.Fatal("certificate upload options are incorrect")
+	}
+	if gotForm.Get("CertName") == "cdn.example.com" {
+		t.Fatal("certificate name is not unique across renewals")
+	}
+}
+
+func TestSyncCertificateIsIdempotent(t *testing.T) {
+	certPEM := testCertificatePEM(t, "cdn.example.com")
+	keyPEM := "private key"
+	storage := &memoryStorage{values: map[string][]byte{
+		"cert": certPEM,
+		"key":  []byte(keyPEM),
+	}}
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"RequestId":"ok"}`))
+	}))
+	defer server.Close()
+
+	h := &Handler{
+		AccessKeyID:     "id",
+		AccessKeySecret: "secret",
+		Endpoint:        server.URL,
+		Domains:         []string{"cdn.example.com"},
+		storage:         storage,
+		client:          server.Client(),
+		logger:          zap.NewNop(),
+	}
+	for range 2 {
+		if err := h.syncCertificate(context.Background(), "cdn.example.com", []string{"cdn.example.com"}, string(certPEM), keyPEM); err != nil {
+			t.Fatalf("syncCertificate failed: %v", err)
+		}
+	}
+	if requests != 1 {
+		t.Fatalf("CDN requests = %d, want 1", requests)
+	}
+}
+
+func TestCertificateNameUsesSanitizedIdentifier(t *testing.T) {
+	h := &Handler{}
+	first := h.certificateName("*.minki.cc", "0123456789abcdef")
+	second := h.certificateName("*.minki.cc", "fedcba9876543210")
+	if !strings.HasPrefix(first, "wildcard.minki.cc-") {
+		t.Fatalf("certificate name = %q, want wildcard.minki.cc prefix", first)
+	}
+	if first == second {
+		t.Fatal("different certificates received the same name")
 	}
 }
 

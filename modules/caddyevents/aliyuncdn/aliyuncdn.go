@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha1" //nolint:gosec // Alibaba Cloud RPC API requires HMAC-SHA1 signing.
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"sort"
@@ -61,7 +63,8 @@ type Handler struct {
 	Endpoint string `json:"endpoint,omitempty"`
 	// Accelerated domain names to update. Up to 10 names are sent per request.
 	Domains []string `json:"domains,omitempty"`
-	// Certificate name in Alibaba Cloud. If empty, the certificate identifier is used.
+	// Certificate name prefix in Alibaba Cloud. The handler adds the issuance
+	// time and certificate fingerprint to keep renewals unique.
 	CertName string `json:"cert_name,omitempty"`
 	// If true, overwrite an existing certificate with the same name.
 	ForceSet bool `json:"force_set,omitempty"`
@@ -165,15 +168,117 @@ func (h *Handler) Handle(ctx context.Context, event caddy.Event) error {
 	if err != nil {
 		return err
 	}
-	certName := h.CertName
-	if certName == "" {
-		certName = identifier
-	}
-	if err := h.updateCDN(ctx, certName, domains, string(certPEM), string(keyPEM)); err != nil {
+	if err := h.syncCertificate(ctx, identifier, domains, string(certPEM), string(keyPEM)); err != nil {
 		return err
 	}
-	h.logger.Info("synchronized certificate to Alibaba Cloud CDN", zap.Strings("domains", domains), zap.String("certificate", certName))
 	return nil
+}
+
+func (h *Handler) syncCertificate(ctx context.Context, identifier string, domains []string, certPEM, keyPEM string) error {
+	fingerprint, err := certificateFingerprint([]byte(certPEM))
+	if err != nil {
+		return err
+	}
+	markerKey := "aliyun_cdn/synced/" + fingerprint
+	if h.alreadySynced(ctx, markerKey, domains) {
+		h.logger.Debug("certificate already synchronized to Alibaba Cloud CDN",
+			zap.Strings("domains", domains),
+			zap.String("fingerprint", fingerprint))
+		return nil
+	}
+
+	certName := h.certificateName(identifier, fingerprint)
+	if err := h.updateCDN(ctx, certName, domains, certPEM, keyPEM); err != nil {
+		return err
+	}
+	record, err := json.Marshal(struct {
+		Domains      []string `json:"domains"`
+		Synchronized string   `json:"synchronized"`
+	}{
+		Domains:      domains,
+		Synchronized: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return fmt.Errorf("encoding certificate sync marker: %w", err)
+	}
+	if err := h.storage.Store(ctx, markerKey, record); err != nil {
+		return fmt.Errorf("saving certificate sync marker: %w", err)
+	}
+	h.logger.Info("synchronized certificate to Alibaba Cloud CDN",
+		zap.Strings("domains", domains),
+		zap.String("certificate", certName),
+		zap.String("fingerprint", fingerprint))
+	return nil
+}
+
+func (h *Handler) alreadySynced(ctx context.Context, markerKey string, domains []string) bool {
+	record, err := h.storage.Load(ctx, markerKey)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			h.logger.Warn("could not load certificate sync marker",
+				zap.String("marker", markerKey),
+				zap.Error(err))
+		}
+		return false
+	}
+	var marker struct {
+		Domains []string `json:"domains"`
+	}
+	if err := json.Unmarshal(record, &marker); err != nil {
+		h.logger.Warn("could not decode certificate sync marker",
+			zap.String("marker", markerKey),
+			zap.Error(err))
+		return false
+	}
+	synced := make(map[string]struct{}, len(marker.Domains))
+	for _, domain := range marker.Domains {
+		synced[domain] = struct{}{}
+	}
+	for _, domain := range domains {
+		if _, ok := synced[domain]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Handler) certificateName(identifier, fingerprint string) string {
+	base := h.CertName
+	if base == "" {
+		base = identifier
+	}
+	base = sanitizeCertificateName(base)
+	const maxBaseLength = 64
+	if len(base) > maxBaseLength {
+		base = base[:maxBaseLength]
+	}
+	shortFingerprint := fingerprint
+	if len(shortFingerprint) > 12 {
+		shortFingerprint = shortFingerprint[:12]
+	}
+	return fmt.Sprintf("%s-%d-%s", base, time.Now().UTC().Unix(), shortFingerprint)
+}
+
+func sanitizeCertificateName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '.', r == '-', r == '_':
+			b.WriteRune(r)
+		case r == '*':
+			b.WriteString("wildcard")
+		default:
+			b.WriteByte('-')
+		}
+	}
+	if b.Len() == 0 {
+		return "certificate"
+	}
+	return b.String()
 }
 
 func coveredDomains(certPEM []byte, domains []string) ([]string, error) {
@@ -207,6 +312,27 @@ func coveredDomains(certPEM []byte, domains []string) ([]string, error) {
 		return nil, errors.New("certificate does not cover any configured CDN domain")
 	}
 	return covered, nil
+}
+
+func certificateFingerprint(certPEM []byte) (string, error) {
+	rest := certPEM
+	for len(rest) > 0 {
+		block, remaining := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		rest = remaining
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return "", fmt.Errorf("parsing certificate: %w", err)
+		}
+		fingerprint := sha256.Sum256(cert.Raw)
+		return fmt.Sprintf("%x", fingerprint), nil
+	}
+	return "", errors.New("certificate does not contain a PEM certificate")
 }
 
 // UnmarshalCaddyfile sets up the handler from Caddyfile tokens. Syntax:
